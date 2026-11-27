@@ -2,33 +2,21 @@
 
 Use Python 3.10+ in a virtual environment. Install PyTorch for your CPU or GPU
 first using https://pytorch.org/get-started/locally/ if you need a specific build.
-Then, from the extracted `traffic_och` folder:
 
+Use traffic.py for regular inference
 ```bash
 python -m pip install -r requirements.txt
 python traffic.py --source traffic.mp4 --device 0 --output runs/traffic_01
 ```
-
-The pretrained weights download on first use. Internet is needed for that
-first download. Use `--device cpu` for a CPU; omit `--device` for automatic
-selection. CPU processing at 1280 pixels may be slow. Start with a short clip:
+Use compare.py for generating comparisons between default yolo and with quick hull algorithm
 
 ```bash
-python traffic.py --source traffic.mp4 --max-frames 100 --device 0 --output runs/trial
-python traffic.py --source intersection.jpg --device cpu --output runs/image_01
-python traffic.py --source 0 --max-frames 300 --output runs/camera_01
+python compare.py --source traffic.mp4 --device 0 --output runs/traffic_01
 ```
-
-Each output directory must be new to prevent overwriting earlier results.
-
-Default vehicle labels are `bicycle`, `car`, `motorcycle`, `bus`, and `truck`.
-The pretrained COCO model groups scooters and motorcycles under `motorcycle`;
-it has no separate labels for scooter, tuk-tuk, electric bike, or van.
-People are excluded from vehicle counts, so riders are not separately counted.
-The motorcycle mask ordinarily represents the vehicle rather than the whole
-rider-plus-vehicle silhouette.
-
-YOLO26 NMS-free head, so `--iou` applies to the default NMS path.
+Use benchmark.py to benchmark tightness and time of quick hull vs brute force algorithm
+```bash
+python bechmark.py --source traffic.mp4 --device 0 --output runs/traffic_01
+```
 
 ## Results
 
@@ -45,6 +33,9 @@ YOLO26 NMS-free head, so `--iou` applies to the default NMS path.
 - COCO labels: https://docs.ultralytics.com/datasets/detect/coco/
 - Segmentation annotations: https://docs.ultralytics.com/datasets/segment/
 
-Consult the Ultralytics license terms when distributing this project or
-integrating the model into a commercial product:
-https://www.ultralytics.com/license
+## Quickhull paper references
+N. K. Linh, P. T. An, and T. V. Hoai. A fast and efficient algorithm for determining the
+connected orthogonal convex hulls. Applied Mathematics and Computation, 429:127183,
+2022. doi:10.1016/j.amc.2022.127183.
+
+
