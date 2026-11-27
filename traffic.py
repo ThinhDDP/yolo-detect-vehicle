@@ -1,4 +1,4 @@
-"""Vehicle instance segmentation + paper-based component orthogonal hulls."""
+"""Vehicle detection and classification with YOLO26s instance masks."""
 from __future__ import annotations
 import argparse
 from collections import Counter
@@ -6,14 +6,13 @@ import json
 from pathlib import Path
 import time
 import numpy as np
-from orthogonal_hull import mask_hulls
 
 
 def get_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source', required=True, help='Image, video, camera index, or RTSP URL')
-    p.add_argument('--model', default='yolo26x-seg.pt')
-    p.add_argument('--output', default='runs/traffic')
+    p.add_argument('--model', default='yolo26s-seg.pt')
+    p.add_argument('--output', default='runs/traffic_yolo_only')
     p.add_argument('--classes', nargs='+', default=['bicycle','car','motorcycle','bus','truck'],
                    help='Exact names in model.names; replace for custom checkpoints')
     p.add_argument('--imgsz', type=int, default=1280)
@@ -21,7 +20,8 @@ def get_parser():
     p.add_argument('--iou', type=float, default=0.70, help='Model NMS threshold')
     p.add_argument('--max-det', type=int, default=1000)
     p.add_argument('--device', default=None, help='0 for CUDA, cpu, or mps')
-    p.add_argument('--min-component-area', type=int, default=1)
+    p.add_argument('--show-boxes', action='store_true', help='Draw bounding boxes (hidden by default)')
+    p.add_argument('--mask-alpha', type=float, default=0.35, help='Mask fill opacity, 0 to 1')
     p.add_argument('--max-frames', type=int, default=0, help='0 means unlimited')
     p.add_argument('--fps', type=float, default=None, help='Override output video FPS')
     p.add_argument('--tile-size', type=int, default=0, help='Optional source-pixel tile size')
@@ -57,6 +57,48 @@ def deduplicate(detections, threshold):
     return kept
 
 
+def group_boundary_points(mask, polygon_points, origin=(0,0)):
+    """Split YOLO polygon vertices by 4-connected mask component.
+
+    polygon_points and returned points are in full-frame pixel-center xy
+    coordinates. Ultralytics may concatenate disconnected external contours;
+    grouping by foreground label prevents a hull spanning separate fragments.
+    If an API version omits a component, recover that component's external
+    contour explicitly and record its source. No pixel-cell corners are added.
+    """
+    import cv2
+    mask=np.asarray(mask,dtype=np.uint8)
+    if not mask.size or not mask.any():
+        return []
+    points=np.asarray(polygon_points,dtype=float).reshape(-1,2)
+    if not np.isfinite(points).all():
+        raise ValueError('Nonfinite polygon point returned by model')
+    count,labels,stats,_=cv2.connectedComponentsWithStats(mask,connectivity=4)
+    origin=np.asarray(origin,dtype=float)
+    local=points-origin
+    pixels=np.rint(local).astype(np.int64)
+    h,w=mask.shape
+    valid=(pixels[:,0]>=0)&(pixels[:,0]<w)&(pixels[:,1]>=0)&(pixels[:,1]<h)
+    ids=np.zeros(len(points),dtype=np.int32)
+    ids[valid]=labels[pixels[valid,1],pixels[valid,0]]
+    groups=[]
+    for component in range(1,count):
+        selected=points[ids==component]
+        source='result.masks.xy'
+        if not len(selected):
+            x,y,cw,ch,_=stats[component]
+            part=(labels[y:y+ch,x:x+cw]==component).astype(np.uint8)
+            contours,_=cv2.findContours(part,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+            selected=np.concatenate([c.reshape(-1,2) for c in contours]).astype(float)
+            selected+=origin+[x,y]
+            source='mask_component_contour_fallback'
+        # Hulls use sets: remove duplicate connector vertices without inventing
+        # new points or depending on the concatenated contour's traversal order.
+        selected=np.unique(selected,axis=0)
+        groups.append({'points_xy':selected.tolist(),'source':source})
+    return groups
+
+
 def infer(model, frame, args, class_ids):
     h, w = frame.shape[:2]
     # Always include full-frame context. Tiles add close-up passes for distant
@@ -82,6 +124,9 @@ def infer(model, frame, args, class_ids):
             raise RuntimeError('Detections have no masks; use an instance-segmentation checkpoint')
         if tuple(result.masks.data.shape[1:]) != crop.shape[:2]:
             raise RuntimeError('retina_masks must return masks in original crop coordinates')
+        polygon_sets = result.masks.xy
+        if len(polygon_sets) != len(result.boxes):
+            raise RuntimeError('Polygon and detection counts do not match')
         boxes = result.boxes.xyxy.cpu().numpy()
         scores = result.boxes.conf.cpu().numpy()
         classes = result.boxes.cls.cpu().numpy().astype(int)
@@ -92,28 +137,64 @@ def infer(model, frame, args, class_ids):
             bx1,by1 = max(0,bx1),max(0,by1)
             bx2,by2 = min(crop.shape[1],bx2),min(crop.shape[0],by2)
             mask = (result.masks.data[i,by1:by2,bx1:bx2].cpu().numpy() > 0.5)
-            components = mask_hulls(mask, args.min_component_area) if mask.size else []
-            for component in components:
-                component['polygon'] = (np.array(component['polygon']) + [x+bx1,y+by1]).tolist()
+            origin=(x+bx1,y+by1)
+            # masks.xy already uses crop-image coordinates; add the tile origin
+            # exactly once to put its vertices into the full source frame.
+            points=np.asarray(polygon_sets[i],dtype=float).reshape(-1,2)+[x,y]
+            point_groups=group_boundary_points(mask,points,origin)
             detections.append(dict(class_id=int(cls), class_name=model.names[int(cls)],
                                    confidence=float(score),
                                    bbox_xyxy=(box+[x,y,x,y]).tolist(),
                                    visible_mask_area_px=int(mask.sum()),
-                                   orthogonal_hulls=components))
+                                   mask_rle=encode_mask(mask, origin),
+                                   point_groups=point_groups))
     return deduplicate(detections,args.tile_nms) if len(crops)>1 else detections
 
 
-def annotate(frame, detections):
+def encode_mask(mask, origin=(0, 0)):
+    """Lossless row-major RLE, starting with a background run; NOT COCO RLE."""
+    flat = np.asarray(mask, dtype=bool).reshape(-1)
+    boundaries = np.flatnonzero(np.diff(np.r_[False, flat, False]))
+    if not len(boundaries):
+        counts = [int(flat.size)]
+    else:
+        counts = np.diff(np.r_[0, boundaries, flat.size]).tolist()
+    return {'size':list(mask.shape), 'origin_xy':list(map(int,origin)),
+            'order':'C', 'counts':counts}
+
+
+def decode_mask(rle):
+    counts = np.asarray(rle['counts'], dtype=np.int64)
+    size = tuple(rle['size'])
+    if (rle.get('order') != 'C' or len(size) != 2 or any(v < 0 for v in size)
+        or counts.ndim != 1 or (counts < 0).any()
+        or int(counts.sum()) != int(np.prod(size))):
+        raise ValueError('Invalid row-major mask RLE')
+    return np.repeat(np.arange(len(counts)) % 2, counts).reshape(size).astype(bool)
+
+
+def annotate(frame, detections, show_boxes=False, mask_alpha=0.35):
     import cv2
     out = frame.copy()
     for d in detections:
         cls = d['class_id']
         color = ((37*cls+80)%230+25, (71*cls+30)%230+25, (113*cls+10)%230+25)
-        for c in d['orthogonal_hulls']:
-            points = np.rint(c['polygon']).astype(np.int32)
-            cv2.polylines(out,[points],True,color,2)
+        mask = decode_mask(d['mask_rle'])
+        ox,oy = d['mask_rle']['origin_xy']
+        mh,mw = mask.shape
+        if mask.size:
+            roi = out[oy:oy+mh,ox:ox+mw]
+            if roi.shape[:2] != mask.shape:
+                raise ValueError('Mask extends outside frame')
+            roi[mask] = np.rint((1-mask_alpha)*roi[mask] +
+                               mask_alpha*np.asarray(color)).astype(np.uint8)
+            # Boundary pixels stay inside the original mask, including holes.
+            eroded = cv2.erode(mask.astype(np.uint8),np.ones((3,3),np.uint8),
+                               borderType=cv2.BORDER_CONSTANT,borderValue=0)
+            roi[mask & ~eroded.astype(bool)] = color
         x1,y1,x2,y2 = np.rint(d['bbox_xyxy']).astype(int)
-        # cv2.rectangle(out,(x1,y1),(x2,y2),color,1)
+        if show_boxes:
+            cv2.rectangle(out,(x1,y1),(x2,y2),color,1)
         cv2.putText(out,f"{d['class_name']} {d['confidence']:.2f}",
                     (max(0,x1),max(16,y1-5)),cv2.FONT_HERSHEY_SIMPLEX,0.5,color,1,cv2.LINE_AA)
     counts = Counter(d['class_name'] for d in detections)
@@ -126,7 +207,7 @@ def main():
     args = get_parser().parse_args()
     if not (0 < args.conf <= 1 and 0 < args.iou <= 1 and 0 < args.tile_nms <= 1):
         raise SystemExit('Confidence and IoU thresholds must be in (0,1]')
-    if (args.imgsz < 32 or args.max_det < 1 or args.min_component_area < 1
+    if (args.imgsz < 32 or args.max_det < 1 or not 0 <= args.mask_alpha <= 1
         or args.tile_size < 0 or not 0 <= args.tile_overlap < 1 or args.max_frames < 0
         or (args.fps is not None and args.fps <= 0)):
         raise SystemExit('Invalid size, count, overlap, or FPS argument')
@@ -142,7 +223,7 @@ def main():
         raise SystemExit(f'Classes not in checkpoint: {sorted(missing)}. Available: {model.names}')
     ids = [name_to_id[n] for n in args.classes]
     output = Path(args.output)
-    output.mkdir(parents=True,exist_ok=True)  # Prevent accidental overwrite.
+    output.mkdir(parents=True,exist_ok=False)  # Prevent accidental overwrite.
     image_extensions = {'.jpg','.jpeg','.png','.bmp','.webp','.tif','.tiff'}
     is_image = Path(args.source).suffix.lower() in image_extensions
     cap = writer = None
@@ -150,7 +231,7 @@ def main():
     started = time.perf_counter()
     metadata = {**vars(args), 'ultralytics_version':ultralytics.__version__,
                 'class_names':model.names, 'counts_meaning':'per-frame detections, not unique vehicles',
-                'hull_input':'pixel cell corners, each 4-connected component separately'}
+                'mask_encoding':'row-major binary RLE, zero run first; crop-relative with origin_xy'}
     # Do not serialize credentials possibly embedded in a stream URL.
     if '://' in metadata['source']:
         metadata['source'] = '<stream URL redacted>'
@@ -183,7 +264,7 @@ def main():
                 row = dict(frame=frame_number, output_timestamp_s=None if is_image else frame_number/fps,
                            counts=dict(counts), detections=detections)
                 log.write(json.dumps(row)+'\n')
-                rendered = annotate(frame,detections)
+                rendered = annotate(frame,detections,args.show_boxes,args.mask_alpha)
                 if is_image:
                     if not cv2.imwrite(str(output/'annotated.jpg'),rendered):
                         raise RuntimeError('Failed to write annotated image')
